@@ -1,0 +1,140 @@
+
+colab指导网站:https://colab.research.google.com/drive/1N9WSchizHv2bfQqkE9Wuiegw_OT7mtGj?usp=sharing#scrollTo=3SYDPesR_1m9
+
+自己手动下载网站:
+https://huggingface.co/camenduru/GVHMR/tree/main/preproc_data  下载六个然后解压放到对应文件夹
+和:https://huggingface.co/camenduru/SMPLer-X/tree/main 下载两个
+https://huggingface.co/camenduru/GVHMR/tree/main 下载五个
+
+在安装 pip install -r requirements.txt 时将 requirements.txt 里面的 pytorch3d 和  torch 和 torchvision 和 --extra-index-url https://download.pytorch.org/whl/cu121 注释掉单独安装
+
+安装pytorch3d的网站为:
+https://github.com/MiroPsota/torch_packages_builder/releases/tag/pytorch3d-0.7.8
+往下翻找到并下载:pytorch3d-0.7.8+pt2.7.0cu128-cp310-cp310-linux_x86_64.whl 
+然后在下载的文件夹打开终端,conda activate 环境,然后输入 pip install pytorch3d-0.7.8+pt2.7.0cu128-cp310-cp310-linux_x86_64.whl 
+
+安装 pytorch 版本为:
+pip install torch==2.7.0 torchvision==0.22.0 torchaudio==2.7.0 --index-url https://download.pytorch.org/whl/cu128
+
+修改/home/user/ssq/GVHMR/hmr4d/utils/preproc/的tracker.py文件内容修改为以下内容
+
+from ultralytics import YOLO
+from hmr4d import PROJ_ROOT
+
+import torch
+import numpy as np
+from tqdm import tqdm
+from collections import defaultdict
+
+# Fix for PyTorch 2.6+ compatibility with ultralytics
+# Monkey patch ultralytics to use weights_only=False for trusted checkpoints
+try:
+    import ultralytics.nn.tasks as ultralytics_tasks
+    from pathlib import Path
+    
+    original_torch_safe_load = ultralytics_tasks.torch_safe_load
+    
+    def patched_torch_safe_load(file, *args, **kwargs):
+        """Patched version that uses weights_only=False for PyTorch 2.6+"""
+        try:
+            ckpt = torch.load(file, map_location="cpu", weights_only=False)
+        except TypeError:
+            # PyTorch < 2.6 doesn't have weights_only parameter
+            ckpt = torch.load(file, map_location="cpu")
+        return ckpt, file  # Return (checkpoint, file_path) as expected by ultralytics
+    
+    ultralytics_tasks.torch_safe_load = patched_torch_safe_load
+except (AttributeError, ImportError):
+    pass  # ultralytics not installed or different version
+
+from hmr4d.utils.seq_utils import (
+    get_frame_id_list_from_mask,
+    linear_interpolate_frame_ids,
+    frame_id_to_mask,
+    rearrange_by_mask,
+)
+from hmr4d.utils.video_io_utils import get_video_lwh
+from hmr4d.utils.net_utils import moving_average_smooth
+
+
+class Tracker:
+    def __init__(self) -> None:
+        # https://docs.ultralytics.com/modes/predict/
+        self.yolo = YOLO(PROJ_ROOT / "inputs/checkpoints/yolo/yolov8x.pt")
+
+    def track(self, video_path):
+        track_history = []
+        cfg = {
+            "device": "cuda",
+            "conf": 0.5,  # default 0.25, wham 0.5
+            "classes": 0,  # human
+            "verbose": False,
+            "stream": True,
+        }
+        results = self.yolo.track(video_path, **cfg)
+        # frame-by-frame tracking
+        track_history = []
+        for result in tqdm(results, total=get_video_lwh(video_path)[0], desc="YoloV8 Tracking"):
+            if result.boxes.id is not None:
+                track_ids = result.boxes.id.int().cpu().tolist()  # (N)
+                bbx_xyxy = result.boxes.xyxy.cpu().numpy()  # (N, 4)
+                result_frame = [{"id": track_ids[i], "bbx_xyxy": bbx_xyxy[i]} for i in range(len(track_ids))]
+            else:
+                result_frame = []
+            track_history.append(result_frame)
+
+        return track_history
+
+    @staticmethod
+    def sort_track_length(track_history, video_path):
+        """This handles the track history from YOLO tracker."""
+        id_to_frame_ids = defaultdict(list)
+        id_to_bbx_xyxys = defaultdict(list)
+        # parse to {det_id : [frame_id]}
+        for frame_id, frame in enumerate(track_history):
+            for det in frame:
+                id_to_frame_ids[det["id"]].append(frame_id)
+                id_to_bbx_xyxys[det["id"]].append(det["bbx_xyxy"])
+        for k, v in id_to_bbx_xyxys.items():
+            id_to_bbx_xyxys[k] = np.array(v)
+
+        # Sort by length of each track (max to min)
+        id_length = {k: len(v) for k, v in id_to_frame_ids.items()}
+        id2length = dict(sorted(id_length.items(), key=lambda item: item[1], reverse=True))
+
+        # Sort by area sum (max to min)
+        id_area_sum = {}
+        l, w, h = get_video_lwh(video_path)
+        for k, v in id_to_bbx_xyxys.items():
+            bbx_wh = v[:, 2:] - v[:, :2]
+            id_area_sum[k] = (bbx_wh[:, 0] * bbx_wh[:, 1] / w / h).sum()
+        id2area_sum = dict(sorted(id_area_sum.items(), key=lambda item: item[1], reverse=True))
+        id_sorted = list(id2area_sum.keys())
+
+        return id_to_frame_ids, id_to_bbx_xyxys, id_sorted
+
+    def get_one_track(self, video_path):
+        # track
+        track_history = self.track(video_path)
+
+        # parse track_history & use top1 track
+        id_to_frame_ids, id_to_bbx_xyxys, id_sorted = self.sort_track_length(track_history, video_path)
+        track_id = id_sorted[0]
+        frame_ids = torch.tensor(id_to_frame_ids[track_id])  # (N,)
+        bbx_xyxys = torch.tensor(id_to_bbx_xyxys[track_id])  # (N, 4)
+
+        # interpolate missing frames
+        mask = frame_id_to_mask(frame_ids, get_video_lwh(video_path)[0])
+        bbx_xyxy_one_track = rearrange_by_mask(bbx_xyxys, mask)  # (F, 4), missing filled with 0
+        missing_frame_id_list = get_frame_id_list_from_mask(~mask)  # list of list
+        bbx_xyxy_one_track = linear_interpolate_frame_ids(bbx_xyxy_one_track, missing_frame_id_list)
+        assert (bbx_xyxy_one_track.sum(1) != 0).all()
+
+        bbx_xyxy_one_track = moving_average_smooth(bbx_xyxy_one_track, window_size=5, dim=0)
+        bbx_xyxy_one_track = moving_average_smooth(bbx_xyxy_one_track, window_size=5, dim=0)
+
+        return bbx_xyxy_one_track
+
+运行代码:
+python tools/demo/demo.py --video=docs/example_video/8-13-4.mp4 -s
+

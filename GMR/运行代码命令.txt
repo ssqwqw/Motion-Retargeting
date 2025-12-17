@@ -1,0 +1,20 @@
+运行代码(需要的是AMASS的SMPL-X的npz格式的数据集,输出的为pkl格式的)
+python scripts/smplx_to_robot.py \
+  --smplx_file /home/user/ssq/GMR/smpl-datasets/C18_-_run_to_hop_to_walk_stageii.npz \
+  --robot unitree_g1 \
+  --save_path /home/user/ssq/GMR/output-smpl-x2pkl/out1.pkl \
+  --rate_limit
+
+运行代码(需要的是LAFAN1的bvh格式的数据集,输出的为pkl格式的)
+python scripts/bvh_to_robot.py \
+  --bvh_file /home/user/ssq/GMR/bvh-datasets/LaFAN1/lafan1/run1_subject2.bvh \
+  --robot unitree_g1 \
+  --save_path /home/user/ssq/GMR/output-bvh2pkl/test1.pkl \
+  --rate_limit
+
+
+从GVHMR中提取到的.pt文件重定向到GMR中,输出为pkl文件
+python scripts/gvhmr_to_robot.py --gvhmr_pred_file /home/user/ssq/GMR/GVHMR_results/football.pt --robot unitree_g1 --save_path /home/user/ssq/GMR/output-gvhmr_to_robot2pkl/test2.pkl --record_video
+
+
+
