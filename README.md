@@ -1,4 +1,4 @@
-# Motion Retargeting - 运动重定向项目
+# G1-Motion Retargeting - 运动重定向项目
 
 一个完整的从视频到机器人运动的重定向系统，支持从单目视频中提取人体姿态并重定向到人形机器人。
 
